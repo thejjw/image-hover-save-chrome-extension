@@ -31,6 +31,9 @@ const CONFIG = {
 let hoverTimer = null;
 let currentImage = null;
 let downloadButton = null;
+let activeDownloadRequestId = null;
+let terminalDownloadRequestId = null;
+let downloadStatusVersion = 0;
 let isEnabled = true;
 let hoverDelay = CONFIG.DEFAULT_HOVER_DELAY; // 1.5 seconds default
 let isDomainExcluded = false;
@@ -160,15 +163,15 @@ function createDownloadButton() {
     const button = document.createElement('div');
     button.className = 'ihs-download-btn';
     button.innerHTML = '💾';
-    button.title = 'Save image';
+    button.title = 'Save media';
     
     button.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (currentImage) {
-            downloadElement(currentImage);
+        const element = currentImage;
+        if (element) {
+            downloadElement(element);
         }
-        hideDownloadButton();
     });
     
     return button;
@@ -206,149 +209,114 @@ function hideDownloadButton() {
     currentImage = null;
 }
 
-// Download image or video
-function downloadElement(element) {
+// Display download progress or completion without relying on the console.
+function showDownloadStatus(icon, title, hideAfter = 0) {
+    if (!downloadButton) return;
+
+    const statusVersion = ++downloadStatusVersion;
+    downloadButton.innerHTML = icon;
+    downloadButton.title = title;
+    downloadButton.style.display = 'block';
+
+    if (hideAfter > 0) {
+        setTimeout(() => {
+            if (!downloadButton || statusVersion !== downloadStatusVersion) return;
+            downloadButton.innerHTML = '💾';
+            downloadButton.title = 'Save media';
+            hideDownloadButton();
+        }, hideAfter);
+    }
+}
+
+// Download an image or video using its browser-selected source.
+async function downloadElement(element) {
     try {
-        let elementUrl;
-        let defaultExtension = 'jpg';
-        
-        // Get element URL based on type
-        if (element.tagName === 'IMG') {
-            elementUrl = element.src;
-            defaultExtension = 'jpg';
-        } else if (element.tagName === 'VIDEO') {
-            // For video elements, try src first, then currentSrc, then first source element
-            elementUrl = element.src || element.currentSrc;
-            defaultExtension = 'mp4';
-            
-            if (!elementUrl) {
-                const sources = element.querySelectorAll('source');
-                if (sources.length > 0) {
-                    elementUrl = sources[0].src;
+        const requestId = globalThis.crypto?.randomUUID?.()
+            || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        activeDownloadRequestId = requestId;
+        terminalDownloadRequestId = null;
+        const media = IHSMediaUtils.resolveElementMedia(element, window.location.href);
+        if (!media?.url) {
+            throw new Error('No downloadable media URL was found');
+        }
+
+        const downloadMode = await storage.get('ihs_download_mode') || 'normal';
+
+        // Helper to download a blob locally for conversion and cache modes.
+        const downloadBlob = (blob, finalFilename) => {
+            const objectUrl = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = objectUrl;
+            link.download = finalFilename;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+            showDownloadStatus('✅', `Saved ${finalFilename}`, 2000);
+        };
+
+        if (media.mediaKind === 'image' && convertWebpToPng && media.url.toLowerCase().includes('webp')) {
+            debug.log('WebP detected and conversion enabled');
+            try {
+                const pngBlob = await convertWebpImageToPng(element);
+                if (pngBlob) {
+                    downloadBlob(pngBlob, media.filename.replace(/\.[^.]+$/, '.png'));
+                    return;
                 }
+            } catch (error) {
+                debug.warn('WebP conversion failed, falling back', error);
             }
         }
-        
-        if (!elementUrl || elementUrl.startsWith('data:')) {
-            // Handle data URLs or missing src
-            if (elementUrl && elementUrl.startsWith('data:')) {
-                // Keep data URL as is
-            } else {
-                debug.warn('Cannot download element: no valid URL');
-                return;
+
+        if (media.mediaKind === 'image' && downloadMode === 'canvas') {
+            try {
+                const canvasBlob = await extractImageToCanvas(element);
+                if (canvasBlob) {
+                    downloadBlob(canvasBlob, media.filename);
+                    return;
+                }
+            } catch (error) {
+                debug.warn('Canvas extraction failed, falling back', error);
             }
         }
-        
-        // Generate filename
-        const urlObj = new URL(elementUrl, window.location.href);
-        let filename = urlObj.pathname.split('/').pop() || 'media';
-        
-        // Strip invalid extensions (like .php) to assign proper media extensions
-        const validExtensions = /\.(jpg|jpeg|png|gif|webp|svg|mp4|webm|avi|mov|mkv)$/i;
-        if (!validExtensions.test(filename)) {
-            // Remove anything after the last dot if it looks like a fake extension
-            if (filename.includes('.')) {
-                filename = filename.substring(0, filename.lastIndexOf('.'));
+
+        if (media.mediaKind === 'image' && downloadMode === 'cache') {
+            showDownloadStatus('⏳', 'Downloading from the page cache...');
+            try {
+                const response = await fetch(media.url);
+                if (response.ok) {
+                    downloadBlob(await response.blob(), media.filename);
+                    return;
+                }
+                debug.warn('Fetch failed with status:', response.status);
+            } catch (error) {
+                debug.warn('Fetch failed, falling back to background', error);
             }
-            if (!filename) filename = 'media';
-            filename += '.' + defaultExtension;
         }
-        
-        // Send download request to background script
-        chrome.storage.sync.get(['ihs_download_mode'], async (result) => {
-            const downloadMode = result.ihs_download_mode || 'normal';
-            const originalHtml = downloadButton ? downloadButton.innerHTML : '💾';
 
-            // Helper to download a blob locally
-            const downloadBlob = (blob, finalFilename) => {
-                const objectUrl = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = objectUrl;
-                a.download = finalFilename;
-                document.body.appendChild(a);
-                a.click();
-                document.body.removeChild(a);
-                setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-
-                if (downloadButton) {
-                    downloadButton.innerHTML = '✅';
-                    setTimeout(() => { 
-                        if (downloadButton) {
-                            downloadButton.innerHTML = originalHtml; 
-                            downloadButton.title = 'Save image';
-                        }
-                    }, 2000);
-                }
-            };
-            
-            // Check if we should convert WebP to PNG
-            if (convertWebpToPng && elementUrl && 
-                (elementUrl.toLowerCase().includes('.webp') || elementUrl.toLowerCase().includes('webp'))) {
-                debug.log('WebP detected and conversion enabled');
-                try {
-                    const pngBlob = await convertWebpImageToPng(element);
-                    if (pngBlob) {
-                        let pngFilename = filename.replace(/\.(webp|WEBP)$/i, '.png');
-                        if (!pngFilename.endsWith('.png')) {
-                            pngFilename = pngFilename.replace(/\.[^.]+$/, '.png');
-                        }
-                        downloadBlob(pngBlob, pngFilename);
-                        return;
-                    }
-                } catch (e) {
-                    debug.warn('WebP conversion failed, falling back', e);
-                }
-            }
-            
-            // Handle canvas extraction mode
-            if (downloadMode === 'canvas') {
-                try {
-                    const canvasBlob = await extractImageToCanvas(element);
-                    if (canvasBlob) {
-                        downloadBlob(canvasBlob, filename);
-                        return;
-                    }
-                } catch (e) {
-                    debug.warn('Canvas extraction failed, falling back', e);
-                }
-            }
-
-            // Handle new Fetch/Cache mode
-            if (downloadMode === 'cache') {
-                if (downloadButton) {
-                    downloadButton.innerHTML = '⏳';
-                    downloadButton.title = 'Downloading...';
-                }
-
-                try {
-                    const response = await fetch(elementUrl);
-                    if (response.ok) {
-                        const blob = await response.blob();
-                        downloadBlob(blob, filename);
-                        return;
-                    } else {
-                        debug.warn('Fetch failed with status:', response.status);
-                    }
-                } catch (e) {
-                    debug.warn('Fetch failed, falling back to background', e);
-                }
-
-                if (downloadButton) {
-                    downloadButton.innerHTML = originalHtml;
-                }
-            }
-            
-            // Final fallback: Normal background download
-            chrome.runtime.sendMessage({
-                type: 'download_image',
-                url: elementUrl,
-                filename: filename,
-                downloadMode: downloadMode
-            });
+        showDownloadStatus('⏳', `Starting ${media.filename}...`);
+        const response = await chrome.runtime.sendMessage({
+            type: 'download_media',
+            url: media.url,
+            filename: media.filename,
+            mimeType: media.mimeType,
+            mediaKind: media.mediaKind,
+            referer: window.location.href,
+            downloadMode,
+            requestId
         });
-        
+
+        if (!response?.success) {
+            throw new Error(response?.error || 'Chrome did not start the download');
+        }
+
+        if (activeDownloadRequestId === requestId && terminalDownloadRequestId !== requestId) {
+            showDownloadStatus('⬇️', `Downloading ${response.filename || media.filename}`);
+        }
+        currentImage = null;
     } catch (error) {
         debug.error('Error downloading element:', error);
+        showDownloadStatus('⚠️', `Download failed: ${error.message}`, 5000);
     }
 }
 
@@ -477,21 +445,13 @@ function getAllImages(settings = {}) {
     if (detectVideo) {
         const videoElements = document.querySelectorAll('video');
         videoElements.forEach(video => {
-            let videoUrl = video.src || video.currentSrc;
-            
-            // If no direct src, check source elements
-            if (!videoUrl) {
-                const sources = video.querySelectorAll('source');
-                if (sources.length > 0) {
-                    videoUrl = sources[0].src;
-                }
-            }
-            
-            if (videoUrl && hasAllowedExtension(videoUrl)) {
+            const media = IHSMediaUtils.resolveElementMedia(video, window.location.href);
+
+            if (media?.url && hasAllowedExtension(media.filename)) {
                 const rect = video.getBoundingClientRect();
                 if (rect.width >= minImageSize && rect.height >= minImageSize) {
                     images.push({
-                        url: videoUrl,
+                        url: media.url,
                         type: 'video',
                         alt: video.getAttribute('title') || video.getAttribute('alt') || '',
                         width: rect.width,
@@ -633,6 +593,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         return true;
     }
+
+    if (message.type === 'ihs:download_status') {
+        if (message.requestId && message.requestId !== activeDownloadRequestId) {
+            sendResponse({ success: true, ignored: true });
+            return true;
+        }
+
+        terminalDownloadRequestId = message.requestId || activeDownloadRequestId;
+        if (message.state === 'complete') {
+            showDownloadStatus('✅', `Saved ${message.filename || 'media'}`, 3000);
+        } else if (message.state === 'interrupted') {
+            const reason = message.error || 'The download was interrupted';
+            showDownloadStatus('⚠️', `Download failed: ${reason}`, 5000);
+        }
+        sendResponse({ success: true });
+        return true;
+    }
     
     debug.log('Unknown message type:', message.type);
 });
@@ -666,15 +643,6 @@ function handleMouseEnter(e) {
         return;
     }
 
-    // Trigger dynamic referer rule request for cross-origin media
-    let mediaUrlToSpoof = null;
-    if (element.tagName === 'IMG') mediaUrlToSpoof = element.src;
-    else if (element.tagName === 'VIDEO') mediaUrlToSpoof = element.currentSrc || element.src;
-    
-    if (mediaUrlToSpoof) {
-        requestRefererRule(mediaUrlToSpoof);
-    }
-    
     // Attempt to remove "nodownload" from video controlslist to allow native downloading
     if (element.tagName === 'VIDEO' && element.hasAttribute('controlslist')) {
         const controlsList = element.getAttribute('controlslist');
@@ -732,27 +700,6 @@ function handleMouseLeave(e) {
 function handleMouseMove(e) {
     if (currentImage && downloadButton && downloadButton.style.display === 'block') {
         positionButton(currentImage, downloadButton);
-    }
-}
-
-// Request background script to spoof referer for specific media URL
-function requestRefererRule(mediaUrl) {
-    try {
-        const mediaUrlObj = new URL(mediaUrl, window.location.href);
-        const mediaHost = mediaUrlObj.hostname;
-        const currentHost = window.location.hostname;
-        
-        // Only request if cross-origin and not a data URL
-        if (mediaHost && mediaHost !== currentHost && !mediaUrl.startsWith('data:')) {
-            debug.log('Requesting referer spoofing for:', mediaHost);
-            chrome.runtime.sendMessage({
-                type: 'ihs:request_referer_rule',
-                mediaHost: mediaHost,
-                referer: window.location.origin + '/'
-            }).catch(() => {});
-        }
-    } catch (e) {
-        debug.warn('Error parsing URL for referer rule:', e);
     }
 }
 

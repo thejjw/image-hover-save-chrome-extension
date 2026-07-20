@@ -2,6 +2,8 @@
 // Copyright (c) Jaewoo Jeon (@thejjw) and Image Hover Save Extension Contributors
 // SPDX-License-Identifier: zlib-acknowledgement
 
+importScripts('media-utils.js');
+
 // Debug flag - set to false to disable all console output
 const DEBUG = false;
 
@@ -18,8 +20,11 @@ const CONFIG = {
     DEFAULT_HOVER_DELAY: 1500
 };
 
-let dynamicRuleIdCount = 1000;
-const hostnameToRuleId = new Map();
+const REFERER_RULE_ID_START = 1000000;
+const DOWNLOAD_TRACKING_PREFIX = 'ihs_download_';
+const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
+let ruleAllocationQueue = Promise.resolve();
+let creatingOffscreenDocument = null;
 
 // Helper: update badge for specific tab
 function updateBadge(disabled, excluded = false, tabId = null) {
@@ -98,16 +103,6 @@ chrome.runtime.onStartup.addListener(() => {
         debug.log('Extension startup, badge state set for all tabs');
     });
 
-    // Clear session-specific dynamic rules on startup
-    chrome.declarativeNetRequest.getDynamicRules((rules) => {
-        const ruleIds = rules.map(r => r.id);
-        if (ruleIds.length > 0) {
-            chrome.declarativeNetRequest.updateDynamicRules({
-                removeRuleIds: ruleIds
-            });
-            debug.log('Stale dynamic rules cleared on startup');
-        }
-    });
 });
 
 // Listen for storage changes to update badges
@@ -135,7 +130,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (info.menuItemId === "ihs-download-link") {
         downloadLinkDirectly(info.linkUrl);
     } else if (info.menuItemId === "ihs-download-video") {
-        downloadVideoDirectly(info.srcUrl, tab);
+        downloadVideoDirectly(info.srcUrl, tab, info);
     } else if (info.menuItemId === "ihs-download-image") {
         downloadImageDirectly(info.srcUrl, tab);
     }
@@ -143,7 +138,15 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 
 // Handle download requests from content script
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.type === 'download_image') {
+    if (message.type === 'download_media') {
+        downloadMedia(message, sender).then(result => {
+            sendResponse({ success: true, ...result });
+        }).catch(error => {
+            debug.error('Media download failed:', error);
+            sendResponse({ success: false, error: error.message });
+        });
+        return true;
+    } else if (message.type === 'download_image') {
         downloadImage(message.url, message.filename, message.downloadMode);
     } else if (message.type === 'download_canvas_image') {
         downloadCanvasImage(message.dataUrl, message.filename);
@@ -179,59 +182,240 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
                 debug.log(`Badge updated for tab ${tabId}: disabled=${disabled}, excluded=${excluded}`);
             });
         }
-    } else if (message.type === 'ihs:request_referer_rule') {
-        addRefererRule(message.mediaHost, message.referer).catch(e => {
-            debug.error('Failed to update referer rule:', e);
-        });
     }
 });
 
-// Dynamic rule management for referer spoofing
-async function addRefererRule(mediaHost, referer) {
-    try {
-        if (hostnameToRuleId.has(mediaHost)) return;
+const processingDownloads = new Set();
 
-        const id = dynamicRuleIdCount++;
-        hostnameToRuleId.set(mediaHost, id);
+// Serialize session-rule allocation so rapid downloads cannot choose the same ID.
+function withRuleAllocationLock(task) {
+    const result = ruleAllocationQueue.then(task, task);
+    ruleAllocationQueue = result.then(() => undefined, () => undefined);
+    return result;
+}
 
-        const rule = {
-            id: id,
-            priority: 1,
-            action: {
-                type: 'modifyHeaders',
-                requestHeaders: [
-                    { header: 'referer', operation: 'set', value: referer },
-                    { header: 'origin', operation: 'remove' }
-                ],
-                responseHeaders: [
-
-                    { header: 'access-control-allow-origin', operation: 'set', value: '*' },
-                    { header: 'access-control-allow-headers', operation: 'set', value: '*' }
-                ]
-            },
-            condition: {
-                urlFilter: mediaHost,
-                resourceTypes: ['main_frame', 'sub_frame', 'xmlhttprequest', 'media', 'image', 'other']
-            }
-        };
-
-        await chrome.declarativeNetRequest.updateDynamicRules({
-            addRules: [rule]
+// Install an exact, session-scoped Referer rule before starting the download.
+async function installRefererRule(mediaUrl, referer) {
+    return withRuleAllocationLock(async () => {
+        const rules = await chrome.declarativeNetRequest.getSessionRules();
+        const ruleId = IHSMediaUtils.findAvailableRuleId(rules, REFERER_RULE_ID_START);
+        const rule = IHSMediaUtils.buildRefererRule(
+            ruleId,
+            mediaUrl,
+            referer
+        );
+        const regexSupport = await chrome.declarativeNetRequest.isRegexSupported({
+            regex: rule.condition.regexFilter,
+            isCaseSensitive: true,
+            requireCapturing: false
         });
-        debug.log(`Dynamic referer rule added for host: ${mediaHost} (ID: ${id}) with referer: ${referer}`);
-    } catch (e) {
-        debug.error(`Error adding dynamic referer rule for ${mediaHost}:`, e);
+
+        if (!regexSupport.isSupported) {
+            throw new Error(`Chrome rejected the media URL rule: ${regexSupport.reason || 'unsupported regex'}`);
+        }
+
+        await chrome.declarativeNetRequest.updateSessionRules({ addRules: [rule] });
+        return ruleId;
+    });
+}
+
+// Remove a session rule after its download reaches a terminal state.
+async function removeRefererRule(ruleId) {
+    if (!Number.isInteger(ruleId)) return;
+    await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
+}
+
+// Ensure Blob URLs are created in a document that can outlive the service worker.
+async function ensureOffscreenDocument() {
+    const documentUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+    const contexts = await chrome.runtime.getContexts({
+        contextTypes: ['OFFSCREEN_DOCUMENT'],
+        documentUrls: [documentUrl]
+    });
+    if (contexts.length > 0) return;
+
+    if (!creatingOffscreenDocument) {
+        creatingOffscreenDocument = chrome.offscreen.createDocument({
+            url: OFFSCREEN_DOCUMENT_PATH,
+            reasons: ['BLOBS'],
+            justification: 'Fetch protected media and keep its Blob URL alive during download.'
+        }).finally(() => {
+            creatingOffscreenDocument = null;
+        });
+    }
+
+    await creatingOffscreenDocument;
+}
+
+// Fetch protected media in an extension document and return its temporary Blob URL.
+async function prepareMediaBlob(url, token) {
+    await ensureOffscreenDocument();
+    const response = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'ihs:prepare_media_blob',
+        url,
+        token
+    });
+    if (!response?.success || !response.objectUrl) {
+        throw new Error(response?.error || 'Could not prepare the protected media download');
+    }
+    return response.objectUrl;
+}
+
+// Release a Blob URL after its Chrome download reaches a terminal state.
+async function releaseMediaBlob(token) {
+    if (!token) return;
+    await ensureOffscreenDocument();
+    await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'ihs:release_media_blob',
+        token
+    });
+}
+
+function downloadTrackingKey(downloadId) {
+    return `${DOWNLOAD_TRACKING_PREFIX}${downloadId}`;
+}
+
+// Start a media download only after any required Referer rule is active.
+async function downloadMedia(message, sender) {
+    const parsedUrl = new URL(message.url);
+    parsedUrl.hash = '';
+    const referer = sender.url || message.referer || '';
+    let ruleId = null;
+    let blobToken = '';
+    let downloadUrl = parsedUrl.href;
+
+    if (/^https?:$/.test(parsedUrl.protocol) && referer) {
+        const parsedReferer = new URL(referer);
+        if (/^https?:$/.test(parsedReferer.protocol)) {
+            ruleId = await installRefererRule(parsedUrl.href, parsedReferer.href);
+        }
+    }
+
+    const filename = IHSMediaUtils.sanitizeFilename(message.filename);
+    const useBlobFetch = message.mediaKind === 'video'
+        && message.downloadMode === 'cache';
+    let downloadId;
+
+    try {
+        if (useBlobFetch && /^https?:$/.test(parsedUrl.protocol)) {
+            blobToken = message.requestId
+                || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            downloadUrl = await prepareMediaBlob(parsedUrl.href, blobToken);
+            await removeRefererRule(ruleId);
+            ruleId = null;
+        }
+
+        downloadId = await chrome.downloads.download({
+            url: downloadUrl,
+            filename,
+            saveAs: false
+        });
+    } catch (error) {
+        await Promise.allSettled([
+            removeRefererRule(ruleId),
+            releaseMediaBlob(blobToken)
+        ]);
+        throw error;
+    }
+
+    const key = downloadTrackingKey(downloadId);
+    try {
+        const metadata = {
+            ruleId,
+            tabId: sender.tab?.id,
+            frameId: sender.frameId,
+            documentId: sender.documentId,
+            filename,
+            mediaKind: message.mediaKind,
+            mimeType: message.mimeType || '',
+            blobToken,
+            requestId: message.requestId || ''
+        };
+        await chrome.storage.session.set({ [key]: metadata });
+
+        // Reconcile immediately in case a very small download already finished.
+        const [item] = await chrome.downloads.search({ id: downloadId });
+        if (item && (item.state === 'complete' || item.state === 'interrupted')) {
+            await handleDownloadChanged({
+                id: downloadId,
+                state: { current: item.state },
+                error: item.error ? { current: item.error } : undefined
+            });
+        }
+    } catch (error) {
+        await Promise.allSettled([
+            removeRefererRule(ruleId),
+            releaseMediaBlob(blobToken),
+            chrome.storage.session.remove(key)
+        ]);
+        throw error;
+    }
+
+    return { downloadId, filename };
+}
+
+// Send the final result only to the content script that started the download.
+async function notifyDownloadStatus(metadata, status) {
+    if (!Number.isInteger(metadata.tabId)) return;
+
+    const options = metadata.documentId
+        ? { documentId: metadata.documentId }
+        : { frameId: metadata.frameId || 0 };
+    await chrome.tabs.sendMessage(metadata.tabId, status, options);
+}
+
+// Persisted metadata lets a restarted service worker finish notification and cleanup.
+async function handleDownloadChanged(delta) {
+    const state = delta.state?.current;
+    if (!['complete', 'interrupted'].includes(state) || processingDownloads.has(delta.id)) return;
+
+    processingDownloads.add(delta.id);
+    const key = downloadTrackingKey(delta.id);
+    let metadata;
+
+    try {
+        metadata = (await chrome.storage.session.get(key))[key];
+        if (!metadata) return;
+
+        const [item] = await chrome.downloads.search({ id: delta.id });
+        const resolvedFilename = item?.filename?.split(/[\\/]/).pop() || metadata.filename;
+        const error = delta.error?.current || item?.error || '';
+
+        await notifyDownloadStatus(metadata, {
+            type: 'ihs:download_status',
+            state,
+            filename: resolvedFilename,
+            error,
+            ...(metadata.requestId ? { requestId: metadata.requestId } : {})
+        }).catch(notificationError => {
+            debug.warn('Could not notify the originating frame:', notificationError);
+        });
+    } catch (error) {
+        debug.error('Failed to finalize download tracking:', error);
+    } finally {
+        if (metadata) {
+            await Promise.allSettled([
+                removeRefererRule(metadata.ruleId),
+                releaseMediaBlob(metadata.blobToken),
+                chrome.storage.session.remove(key)
+            ]);
+        }
+        processingDownloads.delete(delta.id);
     }
 }
+
+chrome.downloads.onChanged.addListener(delta => {
+    handleDownloadChanged(delta);
+});
 
 // Download image function
 async function downloadImage(url, filename, downloadMode = 'normal') {
     try {
         // Clean filename - remove any potentially problematic characters
         const cleanFilename = filename.replace(/[<>:"/\\|?*]/g, '_');
-        
-        let downloadUrl = url;
-        
+
         const downloadId = await chrome.downloads.download({
             url: url,
             filename: cleanFilename,
@@ -241,16 +425,6 @@ async function downloadImage(url, filename, downloadMode = 'normal') {
         debug.log(`Image download started: ${cleanFilename} (ID: ${downloadId}) - Mode: ${downloadMode}`);
     } catch (error) {
         debug.error('Download failed:', error);
-        
-        // Fallback: try to download without custom filename
-        try {
-            await chrome.downloads.download({
-                url: url,
-                saveAs: false
-            });
-        } catch (fallbackError) {
-            debug.error('Fallback download also failed:', fallbackError);
-        }
     }
 }
 
@@ -514,53 +688,33 @@ async function downloadLinkDirectly(url) {
 }
 
 // Download video directly to default directory
-async function downloadVideoDirectly(videoUrl, tab) {
+async function downloadVideoDirectly(videoUrl, tab, info) {
     try {
         debug.log('Downloading video directly:', videoUrl);
-        
-        // Generate clean filename using shared function
-        let cleanFilename = generateCleanFilename(videoUrl, 'video', '.mp4');
-        
-        // Ensure it has a video extension if none present
-        const videoExtensions = ['.mp4', '.webm', '.ogg', '.avi', '.mov', '.wmv', '.flv', '.mkv'];
-        const hasVideoExtension = videoExtensions.some(ext => 
-            cleanFilename.toLowerCase().endsWith(ext.toLowerCase())
+        const referer = info?.frameUrl || info?.pageUrl || tab?.url || '';
+        const filename = IHSMediaUtils.buildMediaFilename(
+            videoUrl,
+            'video/mp4',
+            'mp4',
+            '',
+            referer
         );
-        
-        if (!hasVideoExtension) {
-            // Try to detect extension from URL or default to .mp4
-            const urlLower = videoUrl.toLowerCase();
-            const detectedExt = videoExtensions.find(ext => urlLower.includes(ext.toLowerCase()));
-            cleanFilename += detectedExt || '.maybe.mp4';
-        }
-        
-        // Clean up URL - remove fragment identifiers like #t=0.01
-        let cleanUrl = videoUrl;
-        if (cleanUrl.includes('#')) {
-            cleanUrl = cleanUrl.split('#')[0];
-        }
-        
-        // Download using Chrome downloads API
-        const downloadId = await chrome.downloads.download({
-            url: cleanUrl,
-            filename: cleanFilename,
-            saveAs: false // Don't prompt for save location, use default directory
+        const result = await downloadMedia({
+            url: videoUrl,
+            filename,
+            mimeType: 'video/mp4',
+            mediaKind: 'video',
+            referer
+        }, {
+            tab,
+            frameId: info?.frameId,
+            documentId: info?.documentId,
+            url: referer
         });
-        
-        debug.log('Video download started with ID:', downloadId, 'Filename:', cleanFilename);
-        
+
+        debug.log('Video download started with ID:', result.downloadId, 'Filename:', result.filename);
     } catch (error) {
         debug.error('Error downloading video:', error);
-        
-        // Fallback: try to download without custom filename
-        try {
-            await chrome.downloads.download({
-                url: videoUrl,
-                saveAs: false
-            });
-        } catch (fallbackError) {
-            debug.error('Fallback video download also failed:', fallbackError);
-        }
     }
 }
 
@@ -602,15 +756,5 @@ async function downloadImageDirectly(imageUrl, tab) {
         
     } catch (error) {
         debug.error('Error downloading image:', error);
-        
-        // Fallback: try to download without custom filename
-        try {
-            await chrome.downloads.download({
-                url: imageUrl,
-                saveAs: false
-            });
-        } catch (fallbackError) {
-            debug.error('Fallback image download also failed:', fallbackError);
-        }
     }
 }
