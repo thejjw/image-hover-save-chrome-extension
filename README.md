@@ -33,6 +33,7 @@ _(Note: The Chrome Web Store version may not always have the latest updates.)_
 ## Permissions
 
 - `downloads`: Required to save images to your downloads folder
+- `offscreen`: Required by the optional fetch-based video download mode
 - `storage`: Required to save your preferences and settings
 - `tabs`: Required for cross-tab preference communication and badge indicators
 - `activeTab`: Required to interact with the current webpage
