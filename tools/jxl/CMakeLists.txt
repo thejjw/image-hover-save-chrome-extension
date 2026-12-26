@@ -20,6 +20,8 @@ target_link_options(encoder PRIVATE
   -sEXPORT_ES6=1
   -sENVIRONMENT=web,worker
   -sDYNAMIC_EXECUTION=0
+  # Leave headroom above libjxl's 128 KiB test stack limit.
+  -sSTACK_SIZE=1048576
   -sALLOW_MEMORY_GROWTH=1
   -sABORTING_MALLOC=0
   -sFILESYSTEM=0
