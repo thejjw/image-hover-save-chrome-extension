@@ -6,7 +6,7 @@
 // - JSZip v3.10.1 (MIT) - Copyright (c) 2009-2016 Stuart Knightley, David Duponchel, Franz Buchinger, António Afonso
 
 // Extension version - update this when releasing new versions
-const EXTENSION_VERSION = '1.5.1';
+const EXTENSION_VERSION = '1.6.0';
 
 // Debug flag - set to false to disable all console output
 const DEBUG = false;
@@ -81,6 +81,7 @@ async function initializePopup() {
         const detectVideo = await storage.get('ihs_detect_video');
         const allowedExtensions = await storage.get('ihs_allowed_extensions');
         const convertWebpToPng = await storage.get('ihs_convert_webp_to_png');
+        const convertToJxl = await storage.get('ihs_convert_to_jxl');
         const borderHighlightMode = await storage.get('ihs_border_highlight_mode');
         const longHideDelaySetting = await storage.get('ihs_long_hide_delay');
         
@@ -121,8 +122,8 @@ async function initializePopup() {
         const minImageSizeInput = document.getElementById('minImageSize');
         minImageSizeInput.value = minImageSize || CONFIG.MIN_IMAGE_SIZE;
         
-        // Set WebP to PNG conversion option
-        document.getElementById('convertWebpToPng').checked = convertWebpToPng === true; // Default: false
+        document.getElementById('convertWebpToPng').checked = convertWebpToPng === true;
+        document.getElementById('convertToJxl').checked = convertToJxl === true;
         
         // Set long hide delay option
         document.getElementById('longHideDelay').checked = longHideDelaySetting === true;
@@ -369,6 +370,18 @@ function setupImageDetectionListeners() {
         }
     });
 
+    const convertToJxl = document.getElementById('convertToJxl');
+    convertToJxl.addEventListener('change', async (e) => {
+        const success = await storage.set('ihs_convert_to_jxl', e.target.checked);
+        if (success) {
+            showStatus(e.target.checked ? 'JPEG XL conversion enabled' : 'JPEG XL conversion disabled');
+            await notifyContentScriptSettingsChanged();
+        } else {
+            showStatus('Failed to save JPEG XL conversion setting', 'error');
+            e.target.checked = !e.target.checked;
+        }
+    });
+
     // Long hide delay checkbox
     const longHideDelay = document.getElementById('longHideDelay');
     longHideDelay.addEventListener('change', async (e) => {
@@ -400,6 +413,7 @@ async function getCurrentSettings() {
         const detectVideo = await storage.get('ihs_detect_video');
         const allowedExtensions = await storage.get('ihs_allowed_extensions');
         const convertWebpToPng = await storage.get('ihs_convert_webp_to_png');
+        const convertToJxl = await storage.get('ihs_convert_to_jxl');
         const minImageSize = await storage.get('ihs_min_image_size');
         const borderHighlightMode = await storage.get('ihs_border_highlight_mode');
         const longHideDelay = await storage.get('ihs_long_hide_delay');
@@ -410,6 +424,7 @@ async function getCurrentSettings() {
             detectBackground: detectBackground === true, // Default: false
             detectVideo: detectVideo !== false, // Default: true
             convertWebpToPng: convertWebpToPng === true, // Default: false
+            convertToJxl: convertToJxl === true,
             longHideDelay: longHideDelay === true, // Default: false
             borderHighlightMode: borderHighlightMode || CONFIG.DEFAULT_BORDER_HIGHLIGHT, // Default: 'off'
             minImageSize: minImageSize || CONFIG.MIN_IMAGE_SIZE,
@@ -427,6 +442,7 @@ async function getCurrentSettings() {
             detectBackground: false, // Changed default
             detectVideo: true,
             convertWebpToPng: false, // Default: false
+            convertToJxl: false,
             minImageSize: CONFIG.MIN_IMAGE_SIZE,
             allowedExtensions: CONFIG.DEFAULT_EXTENSIONS
         };

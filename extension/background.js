@@ -225,8 +225,18 @@ async function removeRefererRule(ruleId) {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
 }
 
-// Ensure Blob URLs are created in a document that can outlive the service worker.
-async function ensureOffscreenDocument() {
+// A context can appear before its message listener is ready. Share the entire
+// lookup and creation so concurrent saves wait for createDocument to resolve.
+function ensureOffscreenDocument() {
+    if (!creatingOffscreenDocument) {
+        creatingOffscreenDocument = createOffscreenDocumentIfNeeded().finally(() => {
+            creatingOffscreenDocument = null;
+        });
+    }
+    return creatingOffscreenDocument;
+}
+
+async function createOffscreenDocumentIfNeeded() {
     const documentUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
     const contexts = await chrome.runtime.getContexts({
         contextTypes: ['OFFSCREEN_DOCUMENT'],
@@ -234,30 +244,29 @@ async function ensureOffscreenDocument() {
     });
     if (contexts.length > 0) return;
 
-    if (!creatingOffscreenDocument) {
-        creatingOffscreenDocument = chrome.offscreen.createDocument({
-            url: OFFSCREEN_DOCUMENT_PATH,
-            reasons: ['BLOBS'],
-            justification: 'Fetch protected media and keep its Blob URL alive during download.'
-        }).finally(() => {
-            creatingOffscreenDocument = null;
-        });
-    }
-
-    await creatingOffscreenDocument;
+    await chrome.offscreen.createDocument({
+        url: OFFSCREEN_DOCUMENT_PATH,
+        reasons: ['BLOBS', 'WORKERS'],
+        justification: 'Fetch protected media, optionally encode images as JPEG XL in a worker, and keep Blob URLs alive during downloads.'
+    });
 }
 
 // Fetch protected media in an extension document and return its temporary Blob URL.
-async function prepareMediaBlob(url, token) {
+async function prepareMediaBlob(url, token, convertToJxl) {
     await ensureOffscreenDocument();
     const response = await chrome.runtime.sendMessage({
         target: 'offscreen',
         type: 'ihs:prepare_media_blob',
         url,
-        token
+        token,
+        ...(convertToJxl ? { convertToJxl: true } : {})
     });
     if (!response?.success || !response.objectUrl) {
         throw new Error(response?.error || 'Could not prepare the protected media download');
+    }
+    if (convertToJxl && (response.mimeType !== 'image/jxl'
+        || !response.objectUrl.startsWith('blob:'))) {
+        throw new Error('Expected a JPEG XL Blob URL');
     }
     return response.objectUrl;
 }
@@ -286,25 +295,46 @@ async function downloadMedia(message, sender) {
     let blobToken = '';
     let downloadUrl = parsedUrl.href;
 
-    if (/^https?:$/.test(parsedUrl.protocol) && referer) {
+    const isHttp = /^https?:$/.test(parsedUrl.protocol);
+    if (isHttp && referer) {
         const parsedReferer = new URL(referer);
         if (/^https?:$/.test(parsedReferer.protocol)) {
             ruleId = await installRefererRule(parsedUrl.href, parsedReferer.href);
         }
     }
 
-    const filename = IHSMediaUtils.sanitizeFilename(message.filename);
-    const useBlobFetch = message.mediaKind === 'video'
-        && message.downloadMode === 'cache';
+    let filename = IHSMediaUtils.sanitizeFilename(message.filename);
+    let mimeType = message.mimeType || '';
+    const convertToJxl = message.mediaKind === 'image' && message.convertToJxl === true;
+    const useBlobFetch = convertToJxl
+        || (message.mediaKind === 'video' && message.downloadMode === 'cache');
     let downloadId;
 
     try {
-        if (useBlobFetch && /^https?:$/.test(parsedUrl.protocol)) {
+        if (useBlobFetch && isHttp) {
             blobToken = message.requestId
                 || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-            downloadUrl = await prepareMediaBlob(parsedUrl.href, blobToken);
-            await removeRefererRule(ruleId);
-            ruleId = null;
+            try {
+                downloadUrl = await prepareMediaBlob(parsedUrl.href, blobToken, convertToJxl);
+            } catch (error) {
+                if (!convertToJxl) throw error;
+                // Keep the Referer rule active for the original URL download.
+                debug.warn('Saving original image instead of JPEG XL:', error);
+                await releaseMediaBlob(blobToken).catch(releaseError => {
+                    debug.warn('Could not release image Blob:', releaseError);
+                });
+                blobToken = '';
+            }
+
+            if (blobToken) {
+                await removeRefererRule(ruleId);
+                ruleId = null;
+                if (convertToJxl) {
+                    const stem = filename.replace(/\.[^.]+$/, '').slice(0, 176);
+                    filename = `${IHSMediaUtils.sanitizeFilename(stem)}.jxl`;
+                    mimeType = 'image/jxl';
+                }
+            }
         }
 
         downloadId = await chrome.downloads.download({
@@ -329,7 +359,7 @@ async function downloadMedia(message, sender) {
             documentId: sender.documentId,
             filename,
             mediaKind: message.mediaKind,
-            mimeType: message.mimeType || '',
+            mimeType,
             blobToken,
             requestId: message.requestId || ''
         };
