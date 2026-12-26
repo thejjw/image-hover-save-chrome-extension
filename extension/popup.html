@@ -125,6 +125,14 @@
 
                     <div class="settings-group">
                         <label class="checkbox-label">
+                            <input type="checkbox" id="convertToJxl" aria-describedby="jxlHelp">
+                            <span>Save as JPEG XL (experimental)</span>
+                        </label>
+                        <p class="help-text" id="jxlHelp">HTTP(S) hover saves only. Converts static JPEG, PNG and WebP up to 16 MP locally. Overrides WebP to PNG, fetch and canvas modes. Otherwise saves the original.</p>
+                    </div>
+
+                    <div class="settings-group">
+                        <label class="checkbox-label">
                             <input type="checkbox" id="longHideDelay">
                             <span>Use long hide delay (1.5s)</span>
                         </label>

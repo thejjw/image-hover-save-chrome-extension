@@ -59,7 +59,8 @@ function createHarness(existingState) {
                     });
                     return {
                         success: true,
-                        objectUrl: `blob:chrome-extension://abcdefghijklmnop/${message.token}`
+                        objectUrl: `blob:chrome-extension://abcdefghijklmnop/${message.token}`,
+                        ...state.blobResponse
                     };
                 }
                 if (message.type === 'ihs:release_media_blob') {
@@ -72,9 +73,10 @@ function createHarness(existingState) {
             onMessage: eventStub()
         },
         offscreen: {
-            async createDocument() {
+            async createDocument({ reasons }) {
                 state.offscreenOpen = true;
-                state.events.push({ type: 'offscreen-created' });
+                state.events.push({ type: 'offscreen-created', reasons: [...reasons] });
+                await state.offscreenReady;
             }
         },
         action: {
@@ -110,6 +112,7 @@ function createHarness(existingState) {
         downloads: {
             onChanged: eventStub(),
             async download(options) {
+                if (state.downloadError) throw state.downloadError;
                 const id = state.nextDownloadId++;
                 state.events.push({
                     type: 'download-started',
@@ -155,7 +158,7 @@ function createHarness(existingState) {
     const backgroundPath = path.join(__dirname, '..', 'extension', 'background.js');
     const source = fs.readFileSync(backgroundPath, 'utf8');
     vm.runInContext(
-        `${source}\n;globalThis.__testApi = { downloadMedia, handleDownloadChanged };`,
+        `${source}\n;globalThis.__testApi = { downloadMedia, handleDownloadChanged, prepareMediaBlob };`,
         context,
         { filename: backgroundPath }
     );
@@ -183,6 +186,119 @@ function sender(frameId, documentId) {
         url: `https://example.com/frame?id=${frameId}`
     };
 }
+
+function imageMessage() {
+    return {
+        url: 'https://media.example/image?id=2',
+        filename: 'photo:summer.v2.PNG',
+        mimeType: 'image/png',
+        mediaKind: 'image',
+        downloadMode: 'normal',
+        convertToJxl: true,
+        requestId: 'request-image'
+    };
+}
+
+test('waits for the offscreen receiver even when its context is already visible', async () => {
+    const { api, state } = createHarness();
+    state.blobResponse = { mimeType: 'image/jxl' };
+    let markReady;
+    state.offscreenReady = new Promise(resolve => { markReady = resolve; });
+
+    const video = api.prepareMediaBlob(videoMessage('one').url, 'video', false);
+    await new Promise(setImmediate);
+    assert.equal(state.offscreenOpen, true);
+    const image = api.prepareMediaBlob(imageMessage().url, 'image', true);
+    await new Promise(setImmediate);
+    assert.equal(state.offscreenMessages.length, 0);
+
+    markReady();
+    await Promise.all([video, image]);
+    assert.deepEqual(state.offscreenMessages.map(message => message.token), ['video', 'image']);
+    const creations = state.events.filter(event => event.type === 'offscreen-created');
+    assert.equal(creations.length, 1);
+    assert.deepEqual(creations[0].reasons.sort(), ['BLOBS', 'WORKERS']);
+});
+
+test('downloads JPEG XL under its new name and releases the Blob after restart', async () => {
+    const { api, state } = createHarness();
+    state.blobResponse = { mimeType: 'image/jxl' };
+    const result = await api.downloadMedia(imageMessage(), sender(2));
+    const preparation = state.events.find(event => event.type === 'blob-prepared');
+    assert.deepEqual(preparation.matchingRuleIds, [1000000]);
+    assert.equal(state.offscreenMessages[0].convertToJxl, true);
+
+    const start = state.events.find(event => event.type === 'download-started');
+    assert.deepEqual(start.ruleIds, []);
+    assert.equal(start.options.url, 'blob:chrome-extension://abcdefghijklmnop/request-image');
+    assert.equal(start.options.filename, 'photo_summer.v2.jxl');
+    assert.equal(result.filename, start.options.filename);
+    const metadata = state.session.ihs_download_1;
+    assert.equal(metadata.filename, result.filename);
+    assert.equal(metadata.mimeType, 'image/jxl');
+    assert.equal(metadata.ruleId, null);
+    assert.equal(metadata.blobToken, 'request-image');
+
+    await createHarness(state).api.handleDownloadChanged({
+        id: result.downloadId, state: { current: 'complete' }
+    });
+    assert.equal(state.sentMessages[0].message.filename, result.filename);
+    assert.deepEqual(state.events.at(-1), { type: 'blob-released', token: 'request-image' });
+});
+
+test('reserves space for the JPEG XL suffix on long extensionless names', async () => {
+    const { api, state } = createHarness();
+    state.blobResponse = { mimeType: 'image/jxl' };
+    const message = { ...imageMessage(), filename: 'a'.repeat(180) };
+    const result = await api.downloadMedia(message, sender(2));
+    assert.equal(result.filename, `${'a'.repeat(176)}.jxl`);
+});
+
+for (const blobResponse of [
+    { success: false, error: 'Animated image' },
+    { mimeType: 'image/png' },
+    { mimeType: 'image/jxl', objectUrl: 'https://media.example/not-a-blob' }
+]) {
+    test(`falls back to the protected original for ${blobResponse.error || blobResponse.objectUrl || blobResponse.mimeType}`, async () => {
+        const { api, state } = createHarness();
+        state.blobResponse = blobResponse;
+        const message = imageMessage();
+        const result = await api.downloadMedia(message, sender(2));
+        const start = state.events.find(event => event.type === 'download-started');
+        assert.deepEqual(start.ruleIds, [1000000]);
+        assert.equal(start.options.url, message.url);
+        assert.equal(start.options.filename, 'photo_summer.v2.PNG');
+        assert.equal(result.filename, start.options.filename);
+        const metadata = state.session.ihs_download_1;
+        assert.equal(metadata.mimeType, message.mimeType);
+        assert.equal(metadata.ruleId, 1000000);
+        assert.equal(metadata.blobToken, '');
+        await api.handleDownloadChanged({ id: result.downloadId, state: { current: 'complete' } });
+        assert.equal(state.rules.length, 0);
+        assert.deepEqual(state.events.filter(event => event.type === 'blob-released'), [
+            { type: 'blob-released', token: message.requestId }
+        ]);
+    });
+}
+
+test('releases JPEG XL when Chrome rejects the download', async () => {
+    const { api, state } = createHarness();
+    state.blobResponse = { mimeType: 'image/jxl' };
+    state.downloadError = new Error('Download denied');
+    await assert.rejects(api.downloadMedia(imageMessage(), sender(2)), /Download denied/);
+    assert.equal(state.rules.length, 0);
+    assert.deepEqual(state.events.at(-1), { type: 'blob-released', token: 'request-image' });
+});
+
+test('bypasses conversion without explicit opt-in or an HTTP(S) image URL', async () => {
+    for (const overrides of [{ convertToJxl: false }, { url: 'data:image/png;base64,AA==' }]) {
+        const { api, state } = createHarness();
+        const message = { ...imageMessage(), ...overrides };
+        await api.downloadMedia(message, sender(2));
+        assert.equal(state.offscreenMessages.length, 0);
+        assert.equal(state.events.find(event => event.type === 'download-started').options.url, message.url);
+    }
+});
 
 test('fetches each video through its rule before starting the Blob download', async () => {
     const { api, state } = createHarness();

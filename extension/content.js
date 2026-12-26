@@ -44,6 +44,7 @@ let detectVideo = true;
 let detectSvg = false;
 let detectBackground = false;
 let convertWebpToPng = false;
+let convertToJxl = false;
 let longHideDelay = false;
 
 // Storage helper
@@ -119,6 +120,7 @@ async function initializeExtension() {
         const svgDetect = await storage.get('ihs_detect_svg');
         const bgDetect = await storage.get('ihs_detect_background');
         const webpToPngConvert = await storage.get('ihs_convert_webp_to_png');
+        convertToJxl = (await storage.get('ihs_convert_to_jxl')) === true;
         const borderHighlight = await storage.get('ihs_border_highlight_mode');
         const longHideDelaySetting = await storage.get('ihs_long_hide_delay');
         
@@ -255,7 +257,9 @@ async function downloadElement(element) {
             showDownloadStatus('✅', `Saved ${finalFilename}`, 2000);
         };
 
-        if (media.mediaKind === 'image' && convertWebpToPng && media.url.toLowerCase().includes('webp')) {
+        const requestJxl = convertToJxl && media.mediaKind === 'image' && /^https?:\/\//i.test(media.url);
+        const useLocalImageModes = media.mediaKind === 'image' && !requestJxl;
+        if (useLocalImageModes && convertWebpToPng && media.url.toLowerCase().includes('webp')) {
             debug.log('WebP detected and conversion enabled');
             try {
                 const pngBlob = await convertWebpImageToPng(element);
@@ -268,7 +272,7 @@ async function downloadElement(element) {
             }
         }
 
-        if (media.mediaKind === 'image' && downloadMode === 'canvas') {
+        if (useLocalImageModes && downloadMode === 'canvas') {
             try {
                 const canvasBlob = await extractImageToCanvas(element);
                 if (canvasBlob) {
@@ -280,7 +284,7 @@ async function downloadElement(element) {
             }
         }
 
-        if (media.mediaKind === 'image' && downloadMode === 'cache') {
+        if (useLocalImageModes && downloadMode === 'cache') {
             showDownloadStatus('⏳', 'Downloading from the page cache...');
             try {
                 const response = await fetch(media.url);
@@ -303,6 +307,7 @@ async function downloadElement(element) {
             mediaKind: media.mediaKind,
             referer: window.location.href,
             downloadMode,
+            ...(requestJxl && { convertToJxl: true }),
             requestId
         });
 
@@ -564,6 +569,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             if (message.settings.convertWebpToPng !== undefined) {
                 convertWebpToPng = message.settings.convertWebpToPng;
             }
+            if (message.settings.convertToJxl !== undefined) {
+                convertToJxl = message.settings.convertToJxl === true;
+            }
             if (message.settings.borderHighlightMode !== undefined) {
                 borderHighlightMode = message.settings.borderHighlightMode;
                 
@@ -729,6 +737,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
             debug.log('WebP to PNG conversion changed:', convertWebpToPng);
         }
         
+        if (changes.ihs_convert_to_jxl) {
+            convertToJxl = changes.ihs_convert_to_jxl.newValue === true;
+        }
+
         if (changes.ihs_domain_exclusions) {
             checkDomainExclusion();
         }
